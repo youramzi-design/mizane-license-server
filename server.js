@@ -23,6 +23,50 @@ const ADMIN_KEY  = process.env.ADMIN_KEY  || 'mizane-admin-2025';
 const TOKEN_TTL  = '8d';
 const USE_PG     = !!process.env.DATABASE_URL;
 
+// ── App MiZane Étiquette : certificat hors-ligne signé (ECDSA P-256) ──
+// Clé privée : variable ETIQUETTE_PRIVATE_KEY (PEM) ou fichier etiquette_private.pem.
+// La clé publique correspondante est intégrée dans mizane-etiquette/src/lib/licence.js.
+const crypto = require('crypto');
+const PLAN_ETIQUETTE = 'etiquette';
+let ETIQUETTE_KEY = null;
+try {
+  const pem = process.env.ETIQUETTE_PRIVATE_KEY?.replace(/\\n/g, '\n')
+    ?? fs.readFileSync(path.join(__dirname, 'etiquette_private.pem'), 'utf8');
+  ETIQUETTE_KEY = crypto.createPrivateKey(pem);
+} catch {
+  console.warn('ATTENTION : clé ETIQUETTE_PRIVATE_KEY absente — activation de MiZane Étiquette impossible.');
+}
+
+function signerCertificat(donnees) {
+  const charge = Buffer.from(JSON.stringify(donnees)).toString('base64url');
+  const signature = crypto.sign('sha256', Buffer.from(charge), { key: ETIQUETTE_KEY, dsaEncoding: 'ieee-p1363' });
+  return `${charge}.${signature.toString('base64url')}`;
+}
+
+// Une clé « etiquette » ne marche que dans l'app Étiquette, et inversement
+function verifierProduit(licence, produit) {
+  return (licence.plan === PLAN_ETIQUETTE) === (produit === PLAN_ETIQUETTE);
+}
+const ERR_PRODUIT = { ok: false, erreur: "Cette clé n'est pas valable pour cette application" };
+
+function reponseActivation(licence, machine_id, produit) {
+  const token = jwt.sign(
+    { cle: licence.cle, machine_id, client: licence.client_nom, plan: licence.plan },
+    JWT_SECRET, { expiresIn: TOKEN_TTL });
+  const rep = {
+    ok: true, token,
+    client: licence.client_nom, plan: licence.plan,
+    date_fin: licence.date_fin, jours_restants: joursRestants(licence.date_fin),
+  };
+  if (produit === PLAN_ETIQUETTE) {
+    rep.certificat = signerCertificat({
+      produit: PLAN_ETIQUETTE, cle: licence.cle, machine_id,
+      client: licence.client_nom, emis: new Date().toISOString(),
+    });
+  }
+  return rep;
+}
+
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -167,9 +211,11 @@ app.post('/api/verifier-cle', async (req, res) => {
 
 // POST /api/activer
 app.post('/api/activer', async (req, res) => {
-  const { cle, machine_id, machine_nom, app_version } = req.body;
+  const { cle, machine_id, machine_nom, app_version, produit } = req.body;
   if (!cle || !machine_id)
     return res.status(400).json({ ok: false, erreur: 'Données manquantes' });
+  if (produit === PLAN_ETIQUETTE && !ETIQUETTE_KEY)
+    return res.status(503).json({ ok: false, erreur: 'Activation indisponible, réessayez plus tard' });
   const cleN = cle.trim().toUpperCase();
 
   try {
@@ -178,6 +224,7 @@ app.post('/api/activer', async (req, res) => {
         'SELECT * FROM licences WHERE cle = $1 AND actif = TRUE', [cleN]);
       const licence = rows[0];
       if (!licence) return res.status(404).json({ ok: false, erreur: 'Clé de licence invalide ou révoquée' });
+      if (!verifierProduit(licence, produit)) return res.status(403).json(ERR_PRODUIT);
       if (joursRestants(licence.date_fin) <= 0)
         return res.status(403).json({ ok: false, erreur: 'Licence expirée', expiree: true });
 
@@ -205,20 +252,14 @@ app.post('/api/activer', async (req, res) => {
           [app_version ?? existing.app_version, existing.id]);
       }
 
-      const token = jwt.sign(
-        { cle: licence.cle, machine_id, client: licence.client_nom, plan: licence.plan },
-        JWT_SECRET, { expiresIn: TOKEN_TTL });
-      return res.json({
-        ok: true, token,
-        client: licence.client_nom, plan: licence.plan,
-        date_fin: licence.date_fin, jours_restants: joursRestants(licence.date_fin),
-      });
+      return res.json(reponseActivation(licence, machine_id, produit));
     }
 
     // JSON
     const db      = jsonLire();
     const licence = db.licences.find(l => l.cle === cleN && l.actif);
     if (!licence) return res.status(404).json({ ok: false, erreur: 'Clé de licence invalide ou révoquée' });
+    if (!verifierProduit(licence, produit)) return res.status(403).json(ERR_PRODUIT);
     if (joursRestants(licence.date_fin) <= 0)
       return res.status(403).json({ ok: false, erreur: 'Licence expirée', expiree: true });
 
@@ -245,14 +286,35 @@ app.post('/api/activer', async (req, res) => {
     }
     jsonSauve(db);
 
-    const token = jwt.sign(
-      { cle: licence.cle, machine_id, client: licence.client_nom, plan: licence.plan },
-      JWT_SECRET, { expiresIn: TOKEN_TTL });
-    res.json({
-      ok: true, token,
-      client: licence.client_nom, plan: licence.plan,
-      date_fin: licence.date_fin, jours_restants: joursRestants(licence.date_fin),
-    });
+    res.json(reponseActivation(licence, machine_id, produit));
+  } catch (err) { console.error(err); res.status(500).json({ ok: false, erreur: 'Erreur serveur' }); }
+});
+
+// POST /api/etiquette/statut — vérification silencieuse quand l'app est en ligne.
+// actif:false seulement si la licence ou l'appareil a été révoqué/supprimé par l'admin.
+app.post('/api/etiquette/statut', async (req, res) => {
+  const { cle, machine_id } = req.body;
+  if (!cle || !machine_id)
+    return res.status(400).json({ ok: false, erreur: 'Données manquantes' });
+  try {
+    let actif;
+    if (USE_PG) {
+      const { rows } = await pool.query(
+        `SELECT 1 FROM licences l JOIN activations a ON a.licence_id = l.id
+          WHERE l.cle = $1 AND l.plan = $2 AND l.actif = TRUE AND a.machine_id = $3 AND a.actif = TRUE`,
+        [cle, PLAN_ETIQUETTE, machine_id]);
+      actif = rows.length > 0;
+      if (actif) await pool.query(
+        `UPDATE activations SET last_seen = NOW()
+          WHERE machine_id = $1 AND licence_id = (SELECT id FROM licences WHERE cle = $2)`, [machine_id, cle]);
+    } else {
+      const db = jsonLire();
+      const licence = db.licences.find(l => l.cle === cle && l.plan === PLAN_ETIQUETTE && l.actif);
+      const act = licence && db.activations.find(a => a.licence_id === licence.id && a.machine_id === machine_id && a.actif);
+      actif = !!act;
+      if (act) { act.last_seen = new Date().toISOString(); jsonSauve(db); }
+    }
+    res.json({ ok: true, actif });
   } catch (err) { console.error(err); res.status(500).json({ ok: false, erreur: 'Erreur serveur' }); }
 });
 
@@ -415,8 +477,9 @@ app.post('/admin/licences', adminAuth, async (req, res) => {
           plan, mois, max_appareils, notes } = req.body;
   if (!client_nom) return res.status(400).json({ erreur: 'Nom client obligatoire' });
 
-  const dateFin = new Date();
-  dateFin.setMonth(dateFin.getMonth() + (parseInt(mois) || 12));
+  // Étiquette = paiement unique : pas d'expiration
+  const dateFin = plan === PLAN_ETIQUETTE ? new Date('2099-12-31T00:00:00Z') : new Date();
+  if (plan !== PLAN_ETIQUETTE) dateFin.setMonth(dateFin.getMonth() + (parseInt(mois) || 12));
 
   const cle = genererCle();
   try {
@@ -451,7 +514,7 @@ app.post('/admin/licences', adminAuth, async (req, res) => {
 
 app.put('/admin/licences/:id/plan', adminAuth, async (req, res) => {
   const { plan } = req.body;
-  const PLANS_VALIDES = ['starter', 'pro', 'premium', 'essai'];
+  const PLANS_VALIDES = ['starter', 'pro', 'premium', 'essai', PLAN_ETIQUETTE];
   if (!plan || !PLANS_VALIDES.includes(plan))
     return res.status(400).json({ erreur: `Plan invalide. Valeurs : ${PLANS_VALIDES.join(', ')}` });
   const id = parseInt(req.params.id);

@@ -70,6 +70,7 @@
     .plan-annuel   { background: #312e81; color: #a5b4fc; }
     .plan-illimite { background: #064e3b; color: #34d399; }
     .plan-essai    { background: #14532d; color: #86efac; }
+    .plan-etiquette{ background: #3f2d0a; color: #d4a017; }
 
     /* Modal */
     .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 100;
@@ -215,6 +216,7 @@
           <option value="pro" selected>Pro — 6 500 MAD/an</option>
           <option value="premium">Premium — 10 000 MAD/an</option>
           <option value="essai">Essai gratuit (fonctionnalités Pro)</option>
+          <option value="etiquette">Étiquette (Android) — paiement unique</option>
         </select>
       </div>
       <div class="field">
@@ -288,6 +290,7 @@
         <option value="pro">Pro — 6 500 MAD/an</option>
         <option value="premium">Premium — 10 000 MAD/an</option>
         <option value="essai">Essai gratuit (fonctionnalités Pro)</option>
+          <option value="etiquette">Étiquette (Android) — paiement unique</option>
       </select>
     </div>
     <div class="field">
@@ -437,7 +440,7 @@ function afficherTable(rows) {
           <button class="copy-btn" onclick="copier('${l.cle}')" title="Copier">📋</button>
         </td>
         <td><span class="badge plan-${l.plan}">${l.plan}</span></td>
-        <td style="color:${jr<=7?'#fcd34d':'#94a3b8'}">${expStr}<div style="font-size:11px;color:#64748b">${jr>0?jr+' j restants':'Expirée'}</div></td>
+        <td style="color:${jr<=7?'#fcd34d':'#94a3b8'}">${l.plan === 'etiquette' ? 'À vie' : expStr}<div style="font-size:11px;color:#64748b">${l.plan === 'etiquette' ? 'paiement unique' : jr>0?jr+' j restants':'Expirée'}</div></td>
         <td style="text-align:center">${l.nb_activations}/${l.max_appareils}</td>
         <td>${statut}</td>
         <td>
@@ -700,9 +703,9 @@ async function supprimerAppareil(id) {
 }
 
 async function changerPlan(id, planActuel) {
-  const plansValides = ['starter','pro','premium','essai'];
+  const plansValides = ['starter','pro','premium','essai','etiquette'];
   const nouveau = prompt(
-    `Changer le plan de la licence\n\nPlan actuel : ${planActuel}\n\nPlans disponibles :\n  starter, pro, premium, essai\n\nNouveau plan :`,
+    `Changer le plan de la licence\n\nPlan actuel : ${planActuel}\n\nPlans disponibles :\n  starter, pro, premium, essai, etiquette\n\nNouveau plan :`,
     planActuel
   );
   if (!nouveau || nouveau.trim() === planActuel) return;

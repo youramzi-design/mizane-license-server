@@ -2,3 +2,4 @@ node_modules/
 licenses.json
 .env
 *.log
+*.pem
